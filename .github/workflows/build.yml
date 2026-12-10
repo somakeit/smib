@@ -86,12 +86,16 @@ jobs:
         if: always()
         run: cat "${RUNNER_TEMP}/smoke-test.md" >> "$GITHUB_STEP_SUMMARY" || true
 
+      # Only the labels this workflow actually supplies a build arg for. It deliberately
+      # passes no VERSION (see above), so org.opencontainers.image.version is empty here by
+      # design - requiring it would fail every run. publish.yml passes VERSION and checks
+      # it on the image it is about to push, which is where the version has to be right.
       - name: Check the image's labels
         run: |
           set -euo pipefail
           labels="$(docker inspect --format '{{json .Config.Labels}}' "$IMAGE")"
           echo "$labels" | jq .
-          for key in source version revision; do
+          for key in source revision; do
             value="$(jq -r --arg k "org.opencontainers.image.${key}" '.[$k] // ""' <<< "$labels")"
             if [[ -z "$value" ]]; then
               echo "::error::The image is missing the org.opencontainers.image.${key} label."
