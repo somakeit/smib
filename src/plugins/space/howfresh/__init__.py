@@ -216,16 +216,12 @@ def register(slack: AsyncApp, database: DatabaseManager, schedule: ScheduledEven
         for log in logs:
             logger.info(f"Latest sensor log for {log.device}: {get_sensor_data(log)} at {log.timestamp}")
 
+        # A missing units document degrades to unitless values (see get_units_data), so the
+        # readings are still worth showing - refusing the whole readout because no device has
+        # reported units yet would be a worse answer than "21.5" without the degree sign.
         units_by_device = await SensorUnit.get_for_devices([log.device for log in logs])
         if not units_by_device:
-            await update_message(
-                client,
-                command,
-                context,
-                text="No sensor units found.",
-            )
-            logger.info(f"No sensor units found for devices {[log.device for log in logs]}")
-            return
+            logger.info(f"No sensor units found for devices {[log.device for log in logs]} - rendering unitless")
 
         mode = context.get("howfresh_mode", get_command_mode(command))
         message_blocks = build_sensor_message_blocks(logs, units_by_device, detailed=mode == "detailed")
@@ -677,19 +673,12 @@ def build_stale_footnote(sensor_logs: list["SensorLog"]) -> ContextBlock | None:
     )
 
 
-def collect_device_summary_readings(
-        sensor_log: "SensorLog",
-        units: "SensorUnit | None",
-) -> dict[str, SummaryReading]:
-    return collect_summary_readings(sensor_log, units)
-
-
 def build_summary_sensor_table_blocks(
         sensor_logs: list["SensorLog"],
         units_by_device: dict[str, "SensorUnit"],
 ) -> list[Block]:
     summaries = {
-        sensor_log.device: collect_device_summary_readings(sensor_log, units_by_device.get(sensor_log.device))
+        sensor_log.device: collect_summary_readings(sensor_log, units_by_device.get(sensor_log.device))
         for sensor_log in sensor_logs
     }
 
