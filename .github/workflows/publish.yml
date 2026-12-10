@@ -290,20 +290,36 @@ jobs:
           EXPECTED: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
-          actual="$(
+          # For a multi-platform tag, `.Image` is a map of platform -> image config, not a
+          # single config - so `.config.Labels` only exists one level down. Handle both
+          # shapes, and check every platform rather than trusting one to speak for the
+          # rest: each is built by its own matrix job, so they can disagree.
+          mapfile -t versions < <(
             docker buildx imagetools inspect --format '{{json .Image}}' \
               "${REGISTRY_IMAGE}:${VERSION_TAG}" |
-              jq -r '(.config.Labels // {})["org.opencontainers.image.version"] // ""'
-          )"
-          if [[ -z "$actual" ]]; then
-            echo "::error::The published image has no org.opencontainers.image.version label."
+              jq -r 'if has("config") then {single: .} else . end
+                     | to_entries[]
+                     | "\(.key)=\((.value.config.Labels // {})["org.opencontainers.image.version"] // "")"'
+          )
+          if [[ ${#versions[@]} -eq 0 ]]; then
+            echo "::error::Could not read any image config from ${REGISTRY_IMAGE}:${VERSION_TAG}."
             exit 1
           fi
-          if [[ "$actual" != "$EXPECTED" ]]; then
-            echo "::error::The published image reports version '${actual}' but '${EXPECTED}' was built."
-            exit 1
-          fi
-          echo "Published version label: ${actual}"
+          status=0
+          for entry in "${versions[@]}"; do
+            platform="${entry%%=*}"
+            actual="${entry#*=}"
+            if [[ -z "$actual" ]]; then
+              echo "::error::${platform} has no org.opencontainers.image.version label."
+              status=1
+            elif [[ "$actual" != "$EXPECTED" ]]; then
+              echo "::error::${platform} reports version '${actual}' but '${EXPECTED}' was built."
+              status=1
+            else
+              echo "${platform}: ${actual}"
+            fi
+          done
+          exit "$status"
 
       - name: Get the image index digest
         id: index
