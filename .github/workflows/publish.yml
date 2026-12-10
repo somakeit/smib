@@ -1,0 +1,303 @@
+name: Publish
+
+# Builds the image on a native runner for each platform and pushes it to GitHub Packages
+# (GHCR):
+#   - a published release:  <version>, <major>.<minor>, latest and sha-<commit>.
+#                           A pre-release does not move latest.
+#   - a push to master:     edge and sha-<commit> ("bleeding edge", per CONTRIBUTING.md)
+#   - run by hand:          a build only, unless "push" is ticked
+# The image is built and smoke tested (build.yml) before anything is pushed.
+on:
+  release:
+    types: [published]
+  # TEMPORARY: the push-to-master trigger is commented out for the first merge of this
+  # workflow, so landing it registers the workflows with Actions without immediately
+  # creating the GHCR package from an untested run. Do a dry run first (run Publish by
+  # hand with "push" unticked, which builds both architectures and pushes nothing), then
+  # restore this trigger. Tracked in https://github.com/somakeit/smib/issues/374.
+  # push:
+  #   branches: [master]
+  workflow_dispatch:
+    inputs:
+      push:
+        description: Push the image to GHCR (otherwise build only)
+        type: boolean
+        default: false
+
+concurrency:
+  # A manual run that pushes nothing has its own group, so trying a build never cancels
+  # the run for a merge to master.
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && !inputs.push && '-dry-run' || '' }}
+  # Never abandon a release half way; a newer push to master replaces an older one.
+  cancel-in-progress: ${{ github.event_name != 'release' }}
+
+permissions:
+  contents: read
+
+env:
+  # GHCR needs a lower-case name; the repository is already lower case.
+  REGISTRY_IMAGE: ghcr.io/${{ github.repository }}
+  PUSH: ${{ github.event_name != 'workflow_dispatch' || inputs.push }}
+
+jobs:
+  version:
+    name: Work out the version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      timestamp: ${{ steps.version.outputs.timestamp }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # hatch-vcs works the version out from the tags.
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          # Restore only: this privileged workflow should not write to the cache.
+          save-cache: false
+
+      # The version is dynamic (hatch-vcs reads it from the git tags), so `uv version`
+      # cannot report it; `hatch version` is the tool that resolves the same scheme the
+      # build uses. A clean checkout of a release tag gives a bare version, e.g. 2.3.0.
+      - name: Read the version
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(uvx hatch version | tail -n 1)"
+          if [[ -z "$version" ]]; then
+            echo "::error::Could not work out the project version."
+            exit 1
+          fi
+          {
+            echo "version=${version}"
+            echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      # A release is built from its tag, so the two must agree: the tag is what users
+      # pull, and the version is what the running bot reports.
+      - name: Check the release tag against the version
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The semver image tags below only match a vX.Y.Z tag, optionally with a
+          # pre-release or post-release suffix (v2.0.0-beta1, v2.3.0.post1 both exist
+          # here). A release published with anything else - notably GitHub's
+          # "untagged-..." draft placeholder - would otherwise pass while publishing no
+          # version tags at all.
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Release tag '${TAG}' is not of the form vX.Y.Z (optionally vX.Y.Z-beta1 or vX.Y.Z.post1). Edit the release to use one, then re-run."
+            exit 1
+          fi
+          if [[ "${TAG#v}" != "$VERSION" ]]; then
+            echo "::error::The release tag is '${TAG}' but the version built from it is '${VERSION}'."
+            exit 1
+          fi
+
+  smoke:
+    name: Build and smoke test
+    uses: ./.github/workflows/build.yml
+    permissions:
+      contents: read
+
+  tags:
+    name: Work out the tags
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tags: ${{ steps.meta.outputs.tags }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      # latest=auto only moves latest when a semver tag is generated, so a pre-release
+      # such as v2.0.0-beta1 publishes its version tags without moving latest.
+      - name: Work out the tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY_IMAGE }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=edge,branch=master
+            type=sha,prefix=sha-
+
+      - name: Show the tags
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          {
+            echo "### Image tags (pushed: ${PUSH})"
+            echo
+            echo '```'
+            echo "$TAGS"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  image:
+    name: Build ${{ matrix.platform }}
+    needs: [version, smoke]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Native runners for each architecture: emulating the builder stage's
+          # build-essential compile step under QEMU is far slower.
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Name the platform for file names
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> "$GITHUB_ENV"
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Pushed by digest with no tag; the publish job below puts the tags on the
+      # combined multi-platform image.
+      - name: Build the image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            VERSION=${{ needs.version.outputs.version }}
+            COMMIT_SHA=${{ github.sha }}
+            BUILD_TIMESTAMP=${{ needs.version.outputs.timestamp }}
+            REPOSITORY_URL=${{ github.server_url }}/${{ github.repository }}
+          outputs: ${{ env.PUSH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.REGISTRY_IMAGE) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=image-${{ env.PLATFORM_PAIR }}
+          cache-to: type=gha,mode=max,scope=image-${{ env.PLATFORM_PAIR }}
+          provenance: false
+          sbom: false
+
+      - name: Export the digest
+        if: env.PUSH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - name: Upload the digest
+        if: env.PUSH == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish the multi-platform image
+    needs: [tags, image]
+    if: github.event_name != 'workflow_dispatch' || inputs.push
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download the digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag the combined image
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          TAGS: ${{ needs.tags.outputs.tags }}
+        run: |
+          set -euo pipefail
+          tag_args=()
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] && tag_args+=(-t "$tag")
+          done <<< "$TAGS"
+          sources=()
+          for digest in *; do
+            sources+=("${REGISTRY_IMAGE}@sha256:${digest}")
+          done
+          # GHCR reads the package description and repository link from the index
+          # manifest, not from the per-platform image labels, so copy the Dockerfile's
+          # OCI labels onto the index.
+          annotation_args=()
+          while IFS= read -r annotation; do
+            annotation_args+=(--annotation "index:${annotation}")
+          done < <(
+            docker buildx imagetools inspect --format '{{json .Image}}' "${sources[0]}" |
+              jq -r '(.config.Labels // {}) | to_entries[]
+                | select(.key | startswith("org.opencontainers.image."))
+                | "\(.key)=\(.value)"'
+          )
+          if [[ ${#annotation_args[@]} -eq 0 ]]; then
+            echo "::error::No OCI labels found on ${sources[0]}"
+            exit 1
+          fi
+          echo "Combining ${#sources[@]} platform image(s) into: ${tag_args[*]}"
+          docker buildx imagetools create "${annotation_args[@]}" "${tag_args[@]}" "${sources[@]}"
+
+      - name: Inspect the image
+        env:
+          VERSION_TAG: ${{ needs.tags.outputs.version }}
+        run: docker buildx imagetools inspect "${REGISTRY_IMAGE}:${VERSION_TAG}"
+
+      - name: Get the image index digest
+        id: index
+        env:
+          VERSION_TAG: ${{ needs.tags.outputs.version }}
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${REGISTRY_IMAGE}:${VERSION_TAG}" | jq -r .digest)"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      # Signed with the workflow's OIDC identity and stored beside the image in GHCR;
+      # verify with `gh attestation verify oci://<image> --owner somakeit`.
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY_IMAGE }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true

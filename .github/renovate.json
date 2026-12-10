@@ -24,6 +24,13 @@
       "enabled": false
     },
     {
+      "description": "Keep the SHA-pinned GitHub Actions current, updating the version comment with them",
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions",
+      "addLabels": ["dependencies/github-actions"],
+      "pinDigests": true
+    },
+    {
       "matchUpdateTypes": [
         "minor",
         "patch"
@@ -70,6 +77,7 @@
     "pep621",
     "dockerfile",
     "docker-compose",
+    "github-actions",
     "custom.regex"
   ],
   "pre-commit": {

@@ -1,0 +1,62 @@
+name: CI
+
+# Runs the tests and builds and smoke tests the image on every pull request and every
+# push to master. Nothing is published here: publish.yml does that, reusing build.yml so
+# the image CI tests is built the same way as the image that gets pushed.
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# There is no test suite in the repository yet, so there is no test job here. When one
+# is added, it belongs beside the build job below.
+jobs:
+  build:
+    name: Image
+    uses: ./.github/workflows/build.yml
+    permissions:
+      contents: read
+
+  smoke-test-comment:
+    name: Comment the smoke test result
+    needs: build
+    # Only for a pull request from this repository: a fork's token cannot write
+    # pull request comments.
+    if: >-
+      ${{ always() && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Report the result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.build.result }}
+          PR: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          marker='<!-- ci-smoke-test -->'
+          if [[ "$RESULT" == "success" ]]; then
+            body="${marker}"$'\n'"### Image check passed"$'\n\n'"The image built and the container started, became healthy and initialised its database. [Details](${RUN_URL})"
+          else
+            body="${marker}"$'\n'"### Image check failed"$'\n\n'"The image did not build, or the container did not come up. [Details](${RUN_URL})"
+          fi
+          # Update the existing comment rather than adding one per push.
+          existing="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" \
+            --jq "[.[] | select(.body | startswith(\"${marker}\"))][0].id // empty")"
+          if [[ -n "$existing" ]]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" -f body="$body" >/dev/null
+          else
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" -f body="$body" >/dev/null
+          fi

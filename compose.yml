@@ -11,7 +11,9 @@ services:
     <<: *common
     container_name: smib
     hostname: smib
-    image: smib
+    # Pulls the published image by default; `docker compose up --build` still builds the
+    # working copy and tags it as this image instead.
+    image: ghcr.io/somakeit/smib:${SMIB_IMAGE_TAG:-latest}
     build: .
     environment:
       SMIB_DB_MONGO_DB_HOST: ${SMIB_DB_MONGO_DB_HOST:-smib-db}
