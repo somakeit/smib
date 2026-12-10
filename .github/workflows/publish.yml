@@ -219,7 +219,8 @@ jobs:
 
   publish:
     name: Publish the multi-platform image
-    needs: [tags, image]
+    # `version` is needed for its output, to check the published image reports it.
+    needs: [version, tags, image]
     if: github.event_name != 'workflow_dispatch' || inputs.push
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -283,6 +284,31 @@ jobs:
         env:
           VERSION_TAG: ${{ needs.tags.outputs.version }}
         run: docker buildx imagetools inspect "${REGISTRY_IMAGE}:${VERSION_TAG}"
+
+      # build.yml cannot check this - it builds without a VERSION arg, so the label is
+      # empty there by design. This is the run that passes VERSION, so this is where the
+      # version label has to be right: it is what a pulled image reports about itself, and
+      # what the GHCR package page shows.
+      - name: Check the published version label
+        env:
+          VERSION_TAG: ${{ needs.tags.outputs.version }}
+          EXPECTED: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          actual="$(
+            docker buildx imagetools inspect --format '{{json .Image}}' \
+              "${REGISTRY_IMAGE}:${VERSION_TAG}" |
+              jq -r '(.config.Labels // {})["org.opencontainers.image.version"] // ""'
+          )"
+          if [[ -z "$actual" ]]; then
+            echo "::error::The published image has no org.opencontainers.image.version label."
+            exit 1
+          fi
+          if [[ "$actual" != "$EXPECTED" ]]; then
+            echo "::error::The published image reports version '${actual}' but '${EXPECTED}' was built."
+            exit 1
+          fi
+          echo "Published version label: ${actual}"
 
       - name: Get the image index digest
         id: index
