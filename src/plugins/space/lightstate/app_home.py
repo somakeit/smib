@@ -25,10 +25,25 @@ def reading_age(light_state: SpaceLightState, observed_at: datetime | None = Non
     `updated_at` is when SMIB last wrote the document, refreshed on every save, and the light
     state report carries no device-side timestamp at all - so a device that reconnects after a
     week offline and pushes once looks instantly fresh. `observed_at` is the device's own
-    sensor log timestamp, which is the honest clock; it is only a fallback to `updated_at`
-    when a device has reported light state but no sensor log.
+    sensor log timestamp, which is the honest clock.
+
+    Both are needed, and the age is the *older* of the two. Each covers a failure the other
+    misses: a device replaying old light state has a stale `observed_at` but a fresh
+    `updated_at`, while a device whose light-state pushes have stopped (light sensor
+    unplugged, that push loop failing) while its sensor logs continue has a fresh
+    `observed_at` but a stale `updated_at`. Taking the maximum age flags both rather than
+    letting a live-looking clock vouch for a dead one.
+
+    Properly fixing this needs a device-side timestamp on the light-state report itself,
+    which is a SMIBHID firmware change.
     """
-    return datetime.now(UTC) - as_utc(observed_at or light_state.updated_at)
+    now = datetime.now(UTC)
+    written_age = now - as_utc(light_state.updated_at)
+
+    if observed_at is None:
+        return written_age
+
+    return max(written_age, now - as_utc(observed_at))
 
 
 def is_stale(light_state: SpaceLightState, observed_at: datetime | None = None) -> bool:
@@ -86,6 +101,14 @@ async def get_observed_at_per_device() -> dict[str, datetime]:
     The light state document only knows when SMIB wrote it, so on its own it cannot tell a
     live device from one that reconnected after a week and pushed a single report. The sensor
     log carries the device's own timestamp, which can.
+
+    This reaches into another plugin for a model, which /howfresh deliberately avoids by
+    going through `database.find_model_by_name`. That route is not available here: the
+    DatabaseManager is injected into a plugin's `register()`, and this function is called
+    from the spacestate App Home via `get_space_light_state_blocks()`, which has no
+    database handle to pass down. Importing inside the function rather than at module scope
+    at least keeps a missing sensor plugin from breaking import of this one; the readout
+    then falls back to `updated_at`.
     """
     try:
         from ..smibhid.sensor.models import SensorLog
@@ -139,7 +162,7 @@ async def get_space_light_state_blocks() -> list[Block]:
         details = " · ".join(
             f"{device_config.display_name(state.device)} "
             f"{state.light_value_lux:.0f} lx"
-            f"{STALE_MARKER if is_stale(state, observed_at.get(state.device)) else ''}"
+            f"{' ' + STALE_MARKER if is_stale(state, observed_at.get(state.device)) else ''}"
             for state in states
         )
 

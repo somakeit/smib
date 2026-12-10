@@ -82,6 +82,27 @@ class TestReadingAge:
 
         assert reading_age(state, naive_observation) > timedelta(days=8)
 
+    def test_stale_light_state_is_not_excused_by_a_fresh_sensor_log(self):
+        """
+        The converse failure: a device whose light-state pushes have stopped - light sensor
+        unplugged, or that push loop failing - while its sensor logs keep arriving. The
+        sensor log is fresh, but nothing has confirmed the light state in days, so taking
+        the observation alone would report a days-old light reading as current.
+        """
+        state = make_light_state(updated_at=datetime.now(UTC) - timedelta(days=9))
+        fresh_observation = datetime.now(UTC) - timedelta(minutes=1)
+
+        assert reading_age(state, fresh_observation) > timedelta(days=8)
+        assert is_stale(state, fresh_observation)
+
+    def test_age_is_the_older_of_the_two_clocks(self):
+        """Neither clock alone is trusted: whichever shows less confidence wins."""
+        now = datetime.now(UTC)
+        state = make_light_state(updated_at=now - timedelta(hours=3))
+
+        assert reading_age(state, now - timedelta(minutes=1)) >= timedelta(hours=2)
+        assert reading_age(state, now - timedelta(hours=10)) >= timedelta(hours=9)
+
 
 class TestStaleness:
     def test_recent_reading_is_not_stale(self):
@@ -99,6 +120,17 @@ class TestStaleness:
         observed_at = datetime.now(UTC) - timedelta(days=9)
 
         assert is_excluded(state, observed_at)
+
+    def test_a_zero_stale_after_override_is_honoured(self, monkeypatch):
+        """
+        `stale_after_for` tested the override with `or`, so a deliberate zero - "always mark
+        this device stale" - was falsy and silently fell back to the global hour.
+        """
+        monkeypatch.setitem(
+            config.device, "smibhid_fan", SmibhidDeviceConfig(stale_after=timedelta(0))
+        )
+
+        assert is_stale(make_light_state(device="SMIBHID-FAN"))
 
 
 class TestSelectStatesToRender:

@@ -122,7 +122,10 @@ class SmibhidDevicesConfig(EnvBaseSettings):
         return (0, order, name)
 
     def stale_after_for(self, device: str) -> timedelta:
-        return self.for_device(device).stale_after or self.stale_after
+        # `is not None`, not `or`: a device overriding this to zero means "always mark me
+        # stale", and a falsy-test would silently discard that and use the global value.
+        override = self.for_device(device).stale_after
+        return override if override is not None else self.stale_after
 
     def exclude_after_for(self, device: str) -> timedelta | None:
         override = self.for_device(device).exclude_after
