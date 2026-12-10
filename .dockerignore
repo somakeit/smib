@@ -1,5 +1,18 @@
+# Keep this list to paths that are NOT tracked by git.
+#
+# The builder stage copies the whole context so that a local `docker build`, which passes
+# no VERSION build arg, can derive the version from the git history (hatch-vcs). Excluding
+# a *tracked* path makes git inside the build see it as deleted, which marks the worktree
+# dirty and turns a clean `2.3.0` into `2.3.0.post1.dev0+g<sha>.d<date>`. CI passes
+# VERSION explicitly and so is unaffected, but local builds would report a misleading
+# version. Untracked build output is safe to exclude.
 db/
 static/
 .venv/
 .env
 /compose.override.yaml
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.idea/

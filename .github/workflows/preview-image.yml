@@ -1,0 +1,169 @@
+name: Preview image
+
+# A pull request with the `preview-image` label gets its image pushed to GHCR as
+# pr-<number>, so it can be deployed somewhere and tried out. build.yml builds and smoke
+# tests it exactly as CI does and hands the tested image over; the push job here pushes
+# that image rather than rebuilding it, so what gets deployed is what passed.
+#
+# Adding the label pushes it, and every later push to the branch replaces it. Closing the
+# pull request deletes its tag, and a daily sweep deletes any pr-* tag that has not been
+# pushed for 14 days. latest, edge and the version tags never match that pattern.
+# Pull requests from forks are skipped: their token cannot write packages.
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened, closed]
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # A newer push replaces a preview build still running, and closing the pull request
+  # stops it. Any other label being added gets a group of its own, so labelling a pull
+  # request for some other reason does not cancel a preview build.
+  group: >-
+    ${{ github.event.action == 'labeled' && github.event.label.name != 'preview-image'
+    && github.run_id || format('preview-image-{0}', github.event.pull_request.number || github.ref_name) }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and smoke test
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'pull_request' && github.event.action != 'closed'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && contains(github.event.pull_request.labels.*.name, 'preview-image')
+      && (github.event.action != 'labeled' || github.event.label.name == 'preview-image')) }}
+    uses: ./.github/workflows/build.yml
+    with:
+      preview: true
+    permissions:
+      contents: read
+
+  push:
+    name: Push the preview image
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      pull-requests: write
+    steps:
+      - name: Work out the tag
+        id: tag
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${PR_NUMBER}" ]]; then
+            tag="pr-${PR_NUMBER}"
+          else
+            # A manual run has no pull request, so name the tag after the branch,
+            # reduced to the characters a Docker tag allows.
+            slug="$(printf '%s' "$BRANCH" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/-/g' | cut -c1-100)"
+            tag="preview-${slug}"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Download the tested image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: preview-image
+          path: ${{ runner.temp }}/preview-image
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push the image
+        id: push
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}:${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gunzip -c "${RUNNER_TEMP}/preview-image/preview-image.tar.gz" | docker load
+          docker tag smib:local "$IMAGE"
+          docker push "$IMAGE"
+          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "digest=${digest#*@}" >> "$GITHUB_OUTPUT"
+
+      - name: Write the comment
+        env:
+          IMAGE: ${{ steps.push.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          {
+            echo '<!-- preview-image -->'
+            echo '### Preview image'
+            echo
+            echo "Commit \`${COMMIT}\` passed the smoke test and was pushed for deployed testing (linux/amd64):"
+            echo
+            echo '```sh'
+            echo "docker pull ${IMAGE}"
+            echo '```'
+            echo
+            echo "Digest: \`${DIGEST}\`"
+            echo
+            echo "Every push while the \`preview-image\` label is on replaces it. The tag is deleted when the pull request closes, or after 14 days without a push."
+          } | tee "${RUNNER_TEMP}/preview-comment.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post or update the comment
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          marker='<!-- preview-image -->'
+          body="$(cat "${RUNNER_TEMP}/preview-comment.md")"
+          # Update the existing comment rather than adding one per push.
+          existing="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" \
+            --jq "[.[] | select(.body | startswith(\"${marker}\"))][0].id // empty")"
+          if [[ -n "$existing" ]]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" -f body="$body" >/dev/null
+          else
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" -f body="$body" >/dev/null
+          fi
+
+  delete:
+    name: Delete the pull request's preview tag
+    if: >-
+      ${{ github.event_name == 'pull_request' && github.event.action == 'closed'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && contains(github.event.pull_request.labels.*.name, 'preview-image') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - name: Delete pr-${{ github.event.pull_request.number }}
+        uses: dataaxiom/ghcr-cleanup-action@ac45a8c04b1eb4b27974ca79a0a74f344c93664b # v1.3.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          packages: ${{ github.event.repository.name }}
+          delete-tags: pr-${{ github.event.pull_request.number }}
+
+  sweep:
+    name: Delete stale preview tags
+    if: ${{ github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - name: Delete pr-* and preview-* tags older than 14 days
+        uses: dataaxiom/ghcr-cleanup-action@ac45a8c04b1eb4b27974ca79a0a74f344c93664b # v1.3.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          packages: ${{ github.event.repository.name }}
+          delete-tags: pr-*,preview-*
+          older-than: 14 days
