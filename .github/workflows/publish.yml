@@ -10,13 +10,8 @@ name: Publish
 on:
   release:
     types: [published]
-  # TEMPORARY: the push-to-master trigger is commented out for the first merge of this
-  # workflow, so landing it registers the workflows with Actions without immediately
-  # creating the GHCR package from an untested run. Do a dry run first (run Publish by
-  # hand with "push" unticked, which builds both architectures and pushes nothing), then
-  # restore this trigger. Tracked in https://github.com/somakeit/smib/issues/374.
-  # push:
-  #   branches: [master]
+  push:
+    branches: [master]
   workflow_dispatch:
     inputs:
       push:
