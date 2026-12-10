@@ -1,7 +1,10 @@
 [project]
 name = "smib"
 description = "The SoMakeIt Bot"
-requires-python = ">=3.14.7,<4.0.0"
+# The Python version is pinned in .python-version, which uv reads to install the
+# interpreter for both the dev environment and the image. Keep this to major.minor so a
+# patch bump does not need a change in two places.
+requires-python = ">=3.14,<4.0.0"
 authors = [
     { name = "Sam Cork", email = "sam57719@gmail.com" }
 ]

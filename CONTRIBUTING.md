@@ -21,6 +21,23 @@ A code update should almost always trigger an update or creation of new document
 ### Tests
 We haven't got tests yet, but if we do it will be pytest, feel free to provide pytests for your patch.
 
+### The Python version
+`.python-version` is the single source of truth for the Python version, pinned to
+major.minor (e.g. `3.14`). uv reads it both for your local environment and inside the
+image, so the bot always runs the Python version you develop against - a mismatch between
+the two previously caused runtime failures in `pymongo`.
+
+`requires-python` in `pyproject.toml` tracks the same major.minor as a lower bound.
+Nothing needs to check the two agree: uv refuses to build if they disagree, e.g.
+
+```
+error: The Python request from `.python-version` resolved to Python 3.13.18, which is
+incompatible with the project's Python requirement: `>=3.14, <4.0.0`
+```
+
+To change the Python version, edit `.python-version` and the `requires-python` bound
+together, then run `uv lock`. Renovate proposes both in one pull request.
+
 ### Building the image yourself
 Running SMIB does not need a local build - [the readme](README.md) covers the published
 images. To run your working copy instead:
