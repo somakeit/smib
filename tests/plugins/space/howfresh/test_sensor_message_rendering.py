@@ -63,10 +63,7 @@ from plugins.space.smibhid.sensor.models import (
     SensorUnitMap,
 )
 
-T0 = datetime(2026, 11, 25, 18, 0, 0, tzinfo=UTC)
-
-
-def make_sensor_log(data: dict, *, device: str = "SMIBHID-TEST", timestamp: datetime = T0) -> SensorLog:
+def make_sensor_log(data: dict, *, device: str = "SMIBHID-TEST", timestamp: datetime | None = None) -> SensorLog:
     """
     A SensorLog as the /smibhid/log/sensor route builds it.
 
@@ -75,11 +72,15 @@ def make_sensor_log(data: dict, *, device: str = "SMIBHID-TEST", timestamp: date
     `.data`, `.device` and `.timestamp`, so a constructed model exercises them faithfully
     without standing up a database. `data` is still validated through SensorDataMap so a
     malformed fixture fails here rather than silently rendering.
+
+    The default timestamp is relative to now, not a fixed date: staleness and exclusion are
+    judged against `datetime.now(UTC)`, so a hardcoded "recent" reading silently ages into a
+    stale one and the test starts failing on a date unrelated to any change.
     """
     return SensorLog.model_construct(
         device=device,
-        timestamp=timestamp,
-        received_timestamp=timestamp,
+        timestamp=timestamp if timestamp is not None else datetime.now(UTC) - timedelta(minutes=2),
+        received_timestamp=timestamp if timestamp is not None else datetime.now(UTC) - timedelta(minutes=2),
         data=SensorDataMap.model_validate(data),
     )
 
