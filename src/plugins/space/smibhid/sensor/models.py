@@ -163,9 +163,17 @@ class SensorLog(Document, SensorLogBase):
 
         Grouping in the aggregation rather than fetching per device keeps this to a single
         round trip and avoids needing to know the device list up front.
+
+        The first `$sort` is on (device, timestamp desc) to match the `device_timestamp`
+        index, so Mongo walks the index and takes the first entry per device rather than
+        scanning the whole collection and sorting it in memory. This collection grows by
+        roughly one document per device per minute and is never trimmed, and both /howfresh
+        and every App Home open read it - so a collection scan here gets expensive quickly.
+        The final `$sort` reorders the handful of grouped results (one per device) by
+        recency, which is cheap.
         """
         pipeline = [
-            {"$sort": {"timestamp": pymongo.DESCENDING}},
+            {"$sort": {"device": pymongo.ASCENDING, "timestamp": pymongo.DESCENDING}},
             {"$group": {"_id": "$device", "doc": {"$first": "$$ROOT"}}},
             {"$replaceRoot": {"newRoot": "$doc"}},
             {"$sort": {"timestamp": pymongo.DESCENDING}},
@@ -185,6 +193,15 @@ class SensorLog(Document, SensorLogBase):
 
     class Settings:
         name = "smibhid_sensor_log"
+        indexes = [
+            # Serves get_latest_log_per_device(): the $sort/$group pair below walks this
+            # index instead of scanning the collection. Also serves get_latest_log(device=...),
+            # which is a device-scoped sort on timestamp.
+            pymongo.IndexModel(
+                [("device", pymongo.ASCENDING), ("timestamp", pymongo.DESCENDING)],
+                name="device_timestamp",
+            ),
+        ]
 
 class SensorUnit(Document):
     """
