@@ -24,6 +24,13 @@
       "enabled": false
     },
     {
+      "description": "Keep the SHA-pinned GitHub Actions current, updating the version comment with them",
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions",
+      "addLabels": ["dependencies/github-actions"],
+      "pinDigests": true
+    },
+    {
       "matchUpdateTypes": [
         "minor",
         "patch"
@@ -31,8 +38,9 @@
       "groupName": "all non-major updates"
     },
     {
+      "description": "Move .python-version and requires-python together: the image takes its interpreter from .python-version, and uv fails the build if the two disagree",
       "matchPackageNames": ["python"],
-      "matchManagers": ["pep621", "dockerfile"],
+      "matchManagers": ["pep621", "custom.regex"],
       "groupName": "Python version",
       "addLabels": ["dependencies/python-version"],
       "rangeStrategy": "bump"
@@ -56,8 +64,9 @@
       "skipArtifactsUpdate": false
     },
     {
-      "matchManagers": ["custom.regex"],
-      "matchPackageNames": ["astral-sh/uv"],
+      "description": "uv now arrives as a docker image the Dockerfile copies the binary from, so the dockerfile manager tracks it rather than a regex",
+      "matchManagers": ["dockerfile"],
+      "matchPackageNames": ["ghcr.io/astral-sh/uv"],
       "addLabels": ["dependencies/python-packages"]
     },
     {
@@ -70,6 +79,7 @@
     "pep621",
     "dockerfile",
     "docker-compose",
+    "github-actions",
     "custom.regex"
   ],
   "pre-commit": {
@@ -77,15 +87,17 @@
   },
   "customManagers": [
     {
+      "description": "The Python version, pinned to major.minor in .python-version - the project's single source of truth, which uv reads for both the dev environment and the image",
       "customType": "regex",
       "managerFilePatterns": [
-        "/^Dockerfile$/"
+        "/^\\.python-version$/"
       ],
       "matchStrings": [
-        "ENV UV_VERSION=(?<currentValue>.*?)\\n"
+        "^(?<currentValue>\\d+\\.\\d+)\\s*$"
       ],
-      "depNameTemplate": "astral-sh/uv",
-      "datasourceTemplate": "github-releases"
+      "depNameTemplate": "python",
+      "datasourceTemplate": "python-version",
+      "versioningTemplate": "python"
     },
     {
       "customType": "regex",

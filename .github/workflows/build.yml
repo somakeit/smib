@@ -1,0 +1,119 @@
+name: Build
+
+# Builds the image and smoke tests it. Nothing is pushed.
+# ci.yml calls it on pull requests and pushes to master, publish.yml calls it before it
+# publishes anything, preview-image.yml calls it with `preview`, and it can be run by hand.
+#
+# With `preview`, the tested image is also uploaded as the `preview-image` artifact, so
+# preview-image.yml pushes exactly what passed rather than rebuilding it. Every job here
+# stays read-only: a called workflow may not ask for more permission than its caller
+# grants, so a job that wrote packages would stop ci.yml from starting at all.
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      preview:
+        description: Also upload the tested image as the preview-image artifact
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  # Local only; the real tags are worked out and applied by publish.yml.
+  IMAGE: smib:local
+
+jobs:
+  build:
+    name: Build image and smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # hatch-vcs works the version out from the tags.
+          fetch-depth: 0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Work out the build arguments
+        id: args
+        env:
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          {
+            echo "commit=${COMMIT_SHA}"
+            echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      # linux/amd64 only: a pull request wants fast feedback, and publish.yml builds the
+      # other platform natively when it matters. No VERSION build arg, so the Dockerfile
+      # derives the version from the checked-out git history.
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: ${{ env.IMAGE }}
+          build-args: |
+            COMMIT_SHA=${{ steps.args.outputs.commit }}
+            BUILD_TIMESTAMP=${{ steps.args.outputs.timestamp }}
+            REPOSITORY_URL=${{ github.server_url }}/${{ github.repository }}
+          # Same scope as the linux/amd64 build in publish.yml, which runs after this one
+          # in a publish run and so reuses these layers.
+          cache-from: type=gha,scope=image-linux-amd64
+          cache-to: type=gha,mode=max,scope=image-linux-amd64
+
+      # Starts the image against a throwaway MongoDB and waits for it to report healthy,
+      # so a broken image never reaches the registry.
+      - name: Smoke test the image
+        run: |
+          python3 scripts/smoke_test.py \
+            --image "$IMAGE" \
+            --mongo-image "mongo:${MONGO_TAG}" \
+            --report "${RUNNER_TEMP}/smoke-test.md"
+        env:
+          # Kept in step with compose.yml, which Renovate updates.
+          MONGO_TAG: 8.3.13
+
+      - name: Show the smoke test report
+        if: always()
+        run: cat "${RUNNER_TEMP}/smoke-test.md" >> "$GITHUB_STEP_SUMMARY" || true
+
+      # Only the labels this workflow actually supplies a build arg for. It deliberately
+      # passes no VERSION (see above), so org.opencontainers.image.version is empty here by
+      # design - requiring it would fail every run. publish.yml passes VERSION and checks
+      # it on the image it is about to push, which is where the version has to be right.
+      - name: Check the image's labels
+        run: |
+          set -euo pipefail
+          labels="$(docker inspect --format '{{json .Config.Labels}}' "$IMAGE")"
+          echo "$labels" | jq .
+          for key in source revision; do
+            value="$(jq -r --arg k "org.opencontainers.image.${key}" '.[$k] // ""' <<< "$labels")"
+            if [[ -z "$value" ]]; then
+              echo "::error::The image is missing the org.opencontainers.image.${key} label."
+              exit 1
+            fi
+          done
+
+      # preview-image.yml pushes it from another runner, so it gets the image as a file.
+      - name: Save the image for the preview push
+        if: inputs.preview
+        run: docker save "$IMAGE" | gzip -1 > "${RUNNER_TEMP}/preview-image.tar.gz"
+
+      - name: Upload the image for the preview push
+        if: inputs.preview
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preview-image
+          path: ${{ runner.temp }}/preview-image.tar.gz
+          # Already gzipped.
+          compression-level: 0
+          retention-days: 1

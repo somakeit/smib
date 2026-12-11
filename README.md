@@ -58,9 +58,10 @@ For a comprehensive list of all configuration settings, see [SETTINGS.md](SETTIN
     - Make sure to copy this token, as this will be used as your `SMIB_SLACK_BOT_TOKEN` environment variable. This should start with `xoxb-`
 
 ### Running with Docker
-The easiest way to run SMIB is with Docker Compose:
+SMIB runs with Docker Compose, using a pre-built image from the GitHub Container Registry -
+there is no need to build anything yourself.
 
-- Clone the repository to your target server host
+- Clone the repository to your target server host (for `compose.yml` and the config files)
 - Install docker if not already present
   - If installing on a Raspberry Pi (recommend a pi4), ensure you use a 64 bit OS and follow the [Debian install instructions from Docker](https://docs.docker.com/engine/install/debian/).
 - Set the environment variables (minimum of the slack tokens). See [template.env](template.env) for all possible environment variables.
@@ -69,9 +70,40 @@ The easiest way to run SMIB is with Docker Compose:
   - Timezone
     - Set `SMIB_TIMEZONE` to configure the application timezone explicitly, for example `SMIB_TIMEZONE=Europe/London`.
     - If `SMIB_TIMEZONE` is unset, SMIB uses the standard `TZ` environment variable when available, otherwise it falls back to `Etc/UTC`.
-- To build a specific version/tag:
-  - Use git to checkout the specific branch/tag; e.g. `git checkout v2.0.0`
-- Issue the following command to build and run the local copy of the code: `docker compose up -d --build`
+- Start it: `docker compose up -d`
+
+#### Choosing a Version
+Images are built for `linux/amd64` and `linux/arm64` (so a 64-bit Raspberry Pi works), and
+each one is started against a database and checked before it is published.
+
+| Tag | What it is |
+| --- | --- |
+| `latest` | The newest release. Use this unless you have a reason not to. |
+| `edge` | The current `master` branch - the bleeding edge, updated on every merge. |
+| `2.3.0` | That exact release. |
+| `2.3` | The newest patch release of that minor version. |
+| `sha-abc1234` | One specific commit, for pinning or bisecting. |
+
+`compose.yml` uses `latest` by default. Pick another tag with `SMIB_IMAGE_TAG`:
+
+```sh
+SMIB_IMAGE_TAG=edge docker compose up -d
+```
+
+To upgrade to the newest image for your chosen tag:
+
+```sh
+docker compose pull && docker compose up -d
+```
+
+Release images carry a signed build provenance attestation, which records the workflow run
+that produced them:
+
+```sh
+gh attestation verify oci://ghcr.io/somakeit/smib:latest --owner somakeit
+```
+
+Building the image from a working copy is covered in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 #### Proxy Configuration
 SMIB uses [traefik](https://github.com/traefik/traefik) as a reverse proxy to route requests to different services:

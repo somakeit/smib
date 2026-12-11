@@ -12,6 +12,11 @@ pyvenv.cfg
 .venv
 pip-selfcheck.json
 
+# The patterns above come from a virtualenv template and are unanchored, so they also
+# ignore the project's own top-level scripts/ directory. Keep that one tracked.
+!/scripts/
+!/scripts/**
+
 ### PythonVanilla template
 # Byte-compiled / optimized / DLL files
 __pycache__/
